@@ -16,6 +16,8 @@ import io.vertx.redis.client.RedisConnection;
 import io.vertx.redis.client.RedisReplicas;
 import io.vertx.redis.client.Request;
 import io.vertx.redis.client.Response;
+import io.vertx.redis.client.impl.Primitives.Int;
+import io.vertx.redis.client.impl.Primitives.IntList;
 import io.vertx.redis.client.impl.types.ErrorType;
 import io.vertx.redis.client.impl.types.SimpleStringType;
 
@@ -23,7 +25,6 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -41,11 +42,21 @@ public class RedisClusterConnection implements RedisConnection {
   static final int RETRIES = 16;
 
   // reduce from list of responses to a single response
-  private static final Map<Command, Function<List<Response>, Response>> REDUCERS = new HashMap<>();
+  private static final Map<Command, Function<List<ResponseWithPositions>, Response>> REDUCERS = new HashMap<>();
   // List of commands that should always run only against master nodes
   private static final List<Command> MASTER_ONLY_COMMANDS = new ArrayList<>();
 
   public static void addReducer(Command command, Function<List<Response>, Response> fn) {
+    REDUCERS.put(command, list -> {
+      List<Response> responses = new ArrayList<>(list.size());
+      for (ResponseWithPositions r : list) {
+        responses.add(r.response());
+      }
+      return fn.apply(responses);
+    });
+  }
+
+  static void addNewReducer(Command command, Function<List<ResponseWithPositions>, Response> fn) {
     REDUCERS.put(command, fn);
   }
 
@@ -53,26 +64,124 @@ public class RedisClusterConnection implements RedisConnection {
     MASTER_ONLY_COMMANDS.add(command);
   }
 
+  static class ResponseWithPositions {
+    private final Response response;
+    private final IntList positions;
+
+    private ResponseWithPositions(Response response, IntList positions) {
+      this.response = response;
+      this.positions = positions;
+    }
+
+    public Response response() {
+      return response;
+    }
+
+    public IntList positions() {
+      return positions;
+    }
+  }
+
   final VertxInternal vertx;
   private final RedisConnectionManager connectionManager;
   private final RedisClusterConnectOptions connectOptions;
   final SharedSlots sharedSlots;
   private Slots lastSlots;
-  private final Map<String, PooledRedisConnection> connections;
+  private final Map<String, PooledRedisConnection> connections = new HashMap<>();
+  private boolean connectedToAllNodes = false;
 
   // these fields are only used in `send()` and are ignored in `batch()`, because request batches
   // are always sent to a single node and so no extra support is necessary
   private boolean deferredMulti = false;
   private String boundToEndpoint = null;
 
+  /**
+   * Creates a cluster connection that doesn't hold any pooled connection yet. Unless {@link #connectToAllNodes(Slots)}
+   * is called, it acquires a pooled connection to a node only when a request is sent there, and releases it before
+   * acquiring another one, so it must only be used for a single connection-less request.
+   */
   RedisClusterConnection(Vertx vertx, RedisConnectionManager connectionManager, RedisClusterConnectOptions connectOptions,
-      SharedSlots sharedSlots, Slots lastSlots, Map<String, PooledRedisConnection> connections) {
+      SharedSlots sharedSlots, Slots lastSlots) {
     this.vertx = (VertxInternal) vertx;
     this.connectionManager = connectionManager;
     this.connectOptions = connectOptions;
     this.sharedSlots = sharedSlots;
     this.lastSlots = lastSlots;
-    this.connections = connections;
+  }
+
+  /**
+   * Acquires a pooled connection to every node, one at a time, in the order of {@link Slots#endpoints()}.
+   * Cluster connections that acquire their pooled connections this way can't wait for each other's
+   * pooled connections in a cycle. On failure, releases the pooled connections acquired so far.
+   */
+  Future<Void> connectToAllNodes(Slots slots) {
+    Promise<Void> promise = vertx.promise();
+    connectToAllNodes(slots.endpoints(), 0, promise);
+    return promise.future();
+  }
+
+  private void connectToAllNodes(String[] endpoints, int index, Handler<AsyncResult<Void>> onConnected) {
+    // a pooled connection is often available immediately, so this loops instead of recursing,
+    // which keeps the stack depth independent of the number of nodes
+    for (int i = index; i < endpoints.length; i++) {
+      String endpoint = endpoints[i];
+      Future<PooledRedisConnection> future = connectionManager.getConnection(endpoint, RedisReplicas.NEVER != connectOptions.getUseReplicas() ? Request.cmd(Command.READONLY) : null);
+      if (!future.isComplete()) {
+        int next = i + 1;
+        future.onComplete(ignored -> {
+          if (addConnection(endpoint, future, onConnected)) {
+            connectToAllNodes(endpoints, next, onConnected);
+          }
+        });
+        return;
+      }
+      if (!addConnection(endpoint, future, onConnected)) {
+        return;
+      }
+    }
+
+    connectedToAllNodes = true;
+    onConnected.handle(Future.succeededFuture());
+  }
+
+  // on failure, releases the pooled connections acquired so far and fails `onConnected`
+  private boolean addConnection(String endpoint, Future<PooledRedisConnection> future, Handler<AsyncResult<Void>> onConnected) {
+    if (future.failed()) {
+      releaseAll();
+      onConnected.handle(Future.failedFuture(new RedisConnectException("Failed to connect to all nodes of the cluster\n- " + endpoint + ": " + future.cause().getMessage())));
+      return false;
+    }
+
+    synchronized (connections) {
+      connections.put(endpoint, future.result());
+    }
+    return true;
+  }
+
+  /**
+   * Acquires a pooled connection to given {@code endpoint} for a connection-less request, after releasing
+   * the one it holds, if any. The request therefore never waits for a pooled connection while holding
+   * another one.
+   */
+  private void connectTo(String endpoint, Handler<AsyncResult<Void>> onConnected) {
+    releaseAll();
+    connectionManager.getConnection(endpoint, RedisReplicas.NEVER != connectOptions.getUseReplicas() ? Request.cmd(Command.READONLY) : null)
+      .onFailure(err -> onConnected.handle(Future.failedFuture(err)))
+      .onSuccess(conn -> {
+        synchronized (connections) {
+          connections.put(endpoint, conn);
+        }
+        onConnected.handle(Future.succeededFuture());
+      });
+  }
+
+  private void releaseAll() {
+    synchronized (connections) {
+      for (RedisConnection conn : connections.values()) {
+        conn.close().onFailure(LOG::warn);
+      }
+      connections.clear();
+    }
   }
 
   @Override
@@ -206,6 +315,12 @@ public class RedisClusterConnection implements RedisConnection {
       case 0:
         // can run anywhere
         if (REDUCERS.containsKey(cmd)) {
+          if (!connectedToAllNodes) {
+            // the parts of a connection-less request run on multiple nodes at the same time, so it first
+            // acquires pooled connections to all nodes, in order, like `RedisClusterClient.connect()` does
+            return connectToAllNodes(slots).compose(ignored -> send(request, slots));
+          }
+
           final List<Future<Response>> responses = new ArrayList<>(slots.size());
 
           for (int i = 0; i < slots.size(); i++) {
@@ -221,7 +336,12 @@ public class RedisClusterConnection implements RedisConnection {
               // means if one of the operations failed, then we can fail the handler
               promise.fail(composite.cause());
             } else {
-              promise.complete(REDUCERS.get(cmd).apply(composite.result().list()));
+              List<Response> list = composite.result().list();
+              List<ResponseWithPositions> listWithPositions = new ArrayList<>(list.size());
+              for (Response resp : list) {
+                listWithPositions.add(new ResponseWithPositions(resp, new IntList()));
+              }
+              promise.complete(REDUCERS.get(cmd).apply(listWithPositions));
             }
           });
         } else {
@@ -246,20 +366,29 @@ public class RedisClusterConnection implements RedisConnection {
             return promise.future();
           }
 
-          final Map<Integer, Request> requests = splitRequest(cmd, args);
+          final Collection<RequestWithSlotNumber> groupedRequests = splitRequest(cmd, args);
 
-          if (requests.isEmpty()) {
+          if (groupedRequests.isEmpty()) {
             // we can't continue as we don't know how to split this command
             promise.fail(buildCrossslotFailureMsg(req));
             return promise.future();
           }
 
-          final List<Future<Response>> responses = new ArrayList<>(requests.size());
+          if (!connectedToAllNodes) {
+            return connectToAllNodes(slots).compose(ignored -> send(request, slots));
+          }
 
-          for (Map.Entry<Integer, Request> kv : requests.entrySet()) {
+          final List<Future<Response>> responses = new ArrayList<>(groupedRequests.size());
+          final Map<Integer, IntList> responsePositions = new HashMap<>();
+
+          int i = 0;
+          for (RequestWithSlotNumber rwsn : groupedRequests) {
             final Promise<Response> p = vertx.promise();
-            send(selectEndpoint(slots, kv.getKey(), cmd.isReadOnly(args), forceMasterEndpoint), RETRIES, kv.getValue(), p);
+            send(selectEndpoint(slots, rwsn.slot, cmd.isReadOnly(args), forceMasterEndpoint), RETRIES, rwsn.request, p);
             responses.add(p.future());
+
+            responsePositions.put(i, rwsn.includedArguments);
+            i++;
           }
 
           Future.all(responses).onComplete(composite -> {
@@ -267,7 +396,12 @@ public class RedisClusterConnection implements RedisConnection {
               // means if one of the operations failed, then we can fail the handler
               promise.fail(composite.cause());
             } else {
-              promise.complete(REDUCERS.get(cmd).apply(composite.result().list()));
+              List<Response> list = composite.result().list();
+              List<ResponseWithPositions> listWithPositions = new ArrayList<>(list.size());
+              for (int j = 0; j < list.size(); j++) {
+                listWithPositions.add(new ResponseWithPositions(list.get(j), responsePositions.get(j)));
+              }
+              promise.complete(REDUCERS.get(cmd).apply(listWithPositions));
             }
           });
 
@@ -281,15 +415,29 @@ public class RedisClusterConnection implements RedisConnection {
     }
   }
 
-  private Map<Integer, Request> splitRequest(CommandImpl cmd, List<byte[]> args) {
+  private static class RequestWithSlotNumber {
+    final int slot;
+    final Request request;
+    final IntList includedArguments;
+
+    RequestWithSlotNumber(int slot, Request request) {
+      this.slot = slot;
+      this.request = request;
+      this.includedArguments = new IntList();
+    }
+  }
+
+  private Collection<RequestWithSlotNumber> splitRequest(CommandImpl cmd, List<byte[]> args) {
     // we will split the request across the slots
-    final Map<Integer, Request> map = new IdentityHashMap<>();
+    final Map<Integer, RequestWithSlotNumber> map = new HashMap<>();
+    final Int argCounter = new Int(0);
 
     int lastKey = cmd.iterateKeys(args, (begin, keyIdx, keyStep) -> {
         int slot = ZModem.generate(args.get(keyIdx));
         // get the client for the slot
-        Request request = map.get(slot);
-        if (request == null) {
+        Request request;
+        RequestWithSlotNumber rwsn = map.get(slot);
+        if (rwsn == null) {
           // we need to create a new one
           request = Request.cmd(cmd);
           // all params before the key get added
@@ -297,25 +445,28 @@ public class RedisClusterConnection implements RedisConnection {
             request.arg(args.get(j));
           }
           // add to the map
-          map.put(slot, request);
+          rwsn = new RequestWithSlotNumber(slot, request);
+          map.put(slot, rwsn);
+        } else {
+          request = rwsn.request;
         }
-        // request isn't null anymore
-        request.arg(args.get(keyIdx));
-        // all params before the next key get added
-        for (int j = keyIdx + 1; j < keyIdx + keyStep; j++) {
+        // the key and all params before the next key get added
+        for (int j = keyIdx; j < keyIdx + keyStep; j++) {
           request.arg(args.get(j));
         }
+        rwsn.includedArguments.add(argCounter.value++);
       });
 
     // if there are args after the end they must be added to all requests
-    final Collection<Request> col = map.values();
-    col.forEach(req -> {
+    final Collection<RequestWithSlotNumber> requests = map.values();
+    for (RequestWithSlotNumber rwsn : requests) {
+      Request req = rwsn.request;
       for (int j = lastKey; j < args.size(); j++) {
         req.arg(args.get(j));
       }
-    });
+    }
 
-    return map;
+    return requests;
   }
 
   void send(String selectedEndpoint, int retries, Request command, Handler<AsyncResult<Response>> handler) {
@@ -336,6 +487,17 @@ public class RedisClusterConnection implements RedisConnection {
     }
     PooledRedisConnection connection = connections.get(endpoint);
     if (connection == null) {
+      if (!connectedToAllNodes) {
+        connectTo(endpoint, ar -> {
+          if (ar.succeeded()) {
+            send(endpoint, retries, command, handler);
+          } else {
+            handler.handle(Future.failedFuture(ar.cause()));
+          }
+        });
+        return;
+      }
+
       connectionManager.getConnection(endpoint, RedisReplicas.NEVER != connectOptions.getUseReplicas() ? Request.cmd(Command.READONLY) : null)
         .onSuccess(conn -> {
           synchronized (connections) {
@@ -523,6 +685,17 @@ public class RedisClusterConnection implements RedisConnection {
   private void batch(String endpoint, int retries, List<Request> commands, Handler<AsyncResult<List<Response>>> handler) {
     RedisConnection connection = connections.get(endpoint);
     if (connection == null) {
+      if (!connectedToAllNodes) {
+        connectTo(endpoint, ar -> {
+          if (ar.succeeded()) {
+            batch(endpoint, retries, commands, handler);
+          } else {
+            handler.handle(Future.failedFuture(ar.cause()));
+          }
+        });
+        return;
+      }
+
       connectionManager.getConnection(endpoint, RedisReplicas.NEVER != connectOptions.getUseReplicas() ? Request.cmd(Command.READONLY) : null)
         .onSuccess(conn -> {
           synchronized (connections) {

@@ -885,22 +885,39 @@ public class RedisClusterTest {
             cluster.send(cmd(MGET).arg("key1").arg("key2").arg("nonexisting"), mget -> {
               should.assertTrue(mget.succeeded());
               should.assertEquals(3, mget.result().size());
-              List<String> values = new ArrayList<>();
-              mget.result().forEach(value -> {
-                if (value != null) {
-                  values.add(value.toString());
-                } else {
-                  values.add(null);
-                }
-              });
-              should.assertTrue(values.contains("Hello"));
-              should.assertTrue(values.contains("World"));
-              should.assertTrue(values.contains(null));
+              should.assertEquals("Hello", mget.result().get(0).toString());
+              should.assertEquals("World", mget.result().get(1).toString());
+              should.assertNull(mget.result().get(2));
               test.complete();
             });
           });
         });
       });
+  }
+
+  @Test(timeout = 30_000)
+  public void mgetManyKeysAcrossSlotsKeepsKeyOrder(TestContext should) {
+    final Async test = should.async();
+    final int n = 50;
+
+    List<Future<@Nullable Response>> sets = new ArrayList<>();
+    Request mget = cmd(MGET);
+    for (int i = 0; i < n; i++) {
+      sets.add(client.send(cmd(SET).arg("order-key-" + i).arg("order-value-" + i)));
+      mget.arg("order-key-" + i);
+    }
+    mget.arg("order-missing");
+
+    Future.all(sets)
+      .compose(ignored -> client.send(mget))
+      .onComplete(should.asyncAssertSuccess(response -> {
+        should.assertEquals(n + 1, response.size());
+        for (int i = 0; i < n; i++) {
+          should.assertEquals("order-value-" + i, response.get(i).toString());
+        }
+        should.assertNull(response.get(n));
+        test.complete();
+      }));
   }
 
   @Test(timeout = 30_000)
@@ -930,12 +947,11 @@ public class RedisClusterTest {
         })
         .compose(mgetResponse -> {
           System.out.println("mget operation successfully");
-          Set<String> mgetRet = mgetResponse.stream().map(Response::toString)
-            .collect(Collectors.toSet());
-          should.assertTrue(mgetRet.contains(argv1));
-          should.assertTrue(mgetRet.contains(argv2));
-          should.assertTrue(mgetRet.contains(argv3));
-          should.assertTrue(mgetRet.contains(argv4));
+          should.assertEquals(4, mgetResponse.size());
+          should.assertEquals(argv1, mgetResponse.get(0).toString());
+          should.assertEquals(argv2, mgetResponse.get(1).toString());
+          should.assertEquals(argv3, mgetResponse.get(2).toString());
+          should.assertEquals(argv4, mgetResponse.get(3).toString());
           test.complete();
           return Future.succeededFuture();
         });
@@ -972,12 +988,11 @@ public class RedisClusterTest {
         })
         .compose(mgetResponse -> {
           System.out.println("mget operation successfully");
-          Set<String> mgetRet = mgetResponse.stream().map(Response::toString)
-            .collect(Collectors.toSet());
-          should.assertTrue(mgetRet.contains(argv1));
-          should.assertTrue(mgetRet.contains(argv2));
-          should.assertTrue(mgetRet.contains(argv3));
-          should.assertTrue(mgetRet.contains(argv4));
+          should.assertEquals(4, mgetResponse.size());
+          should.assertEquals(argv1, mgetResponse.get(0).toString());
+          should.assertEquals(argv3, mgetResponse.get(1).toString());
+          should.assertEquals(argv2, mgetResponse.get(2).toString());
+          should.assertEquals(argv4, mgetResponse.get(3).toString());
           test.complete();
           return Future.succeededFuture();
         });

@@ -31,6 +31,14 @@ public abstract class BaseRedisClient implements Redis {
     this.connectionManager.close();
   }
 
+  /**
+   * Returns a connection for a single connection-less {@link #send(Request)} or {@link #batch(List)},
+   * which closes it afterwards. By default, this is {@link #connect()}.
+   */
+  Future<RedisConnection> connectOneShot() {
+    return connect();
+  }
+
   @Override
   public Future<@Nullable Response> send(Request request) {
     final CommandImpl cmd = (CommandImpl) request.command();
@@ -41,7 +49,7 @@ public abstract class BaseRedisClient implements Redis {
       return vertx.getOrCreateContext().failedFuture("Transactional command in connection-less mode not allowed");
     }
 
-    return connect()
+    return connectOneShot()
       .compose(conn ->
         conn.send(request)
           // regardless of the result, return the connection to the pool
@@ -67,7 +75,7 @@ public abstract class BaseRedisClient implements Redis {
         // executed on a single connection and can therefore contain the whole transaction
       }
 
-      return connect()
+      return connectOneShot()
         .compose(conn ->
           conn.batch(requests)
             // regardless of the result, return the connection to the pool
