@@ -24,7 +24,7 @@
   </parent>
 
   <artifactId>vertx-redis-client</artifactId>
-  <version>4.5.28</version>
+  <version>4.5.28-ua.2</version>
 
   <name>Vert.x Redis Client</name>
 
@@ -43,7 +43,7 @@
       <dependency>
         <groupId>io.vertx</groupId>
         <artifactId>vertx-dependencies</artifactId>
-        <version>${project.version}</version>
+        <version>4.5.28</version>
         <type>pom</type>
         <scope>import</scope>
       </dependency>
